@@ -195,8 +195,48 @@ class Edit_Orders_For_WooCommerce_Settlement_Executor {
 	 * @return array|WP_Error { status, plan, refund }
 	 */
 	public static function run( WC_Order $order, Edit_Orders_For_WooCommerce_Settlement_Plan $plan, $balance = null ) {
-		$refund = null;
-		$notes  = $plan->get_descriptions();
+		$refund          = null;
+		$balance_refunds = array();
+		$refunds_made    = array();
+		$notes           = $plan->get_descriptions();
+
+		// Money first. The part of a line paid on a balance order is refunded from that
+		// order, through the gateway it was paid with, before the original order.
+		foreach ( $plan->get_balance_refunds() as $balance_id => $lines ) {
+			$paid = wc_get_order( $balance_id );
+			if ( ! $paid ) {
+				continue;
+			}
+			if ( $balance ) {
+				Edit_Orders_For_WooCommerce_Balance_Orders::renew_applying( $balance );
+			}
+			$amount = $plan->get_balance_refund_amount( $balance_id );
+			$done   = Edit_Orders_For_WooCommerce_Refunds::refund(
+				$paid,
+				$lines,
+				$amount,
+				/* translators: %s: original order number. */
+				sprintf( __( 'Order #%s edited', 'wpheka-edit-orders-for-woocommerce' ), $order->get_order_number() )
+			);
+			if ( is_wp_error( $done ) ) {
+				$order = wc_get_order( $order->get_id() );
+				$order->add_order_note(
+					sprintf(
+						/* translators: 1: balance order number, 2: error message. */
+						__( 'Order edit not applied: the refund on balance order #%1$s could not be recorded (%2$s).', 'wpheka-edit-orders-for-woocommerce' ),
+						$paid->get_order_number(),
+						$done->get_error_message()
+					) . self::refunds_made_note( $order, $refunds_made )
+				);
+				$order->save();
+				return $done;
+			}
+			$balance_refunds[ $balance_id ] = $done;
+			$refunds_made[]                 = array(
+				'order'  => $paid,
+				'amount' => $amount,
+			);
+		}
 
 		// Money first: if the refund can't even be recorded, nothing else changes.
 		if ( $plan->get_refund_lines() ) {
@@ -208,19 +248,25 @@ class Edit_Orders_For_WooCommerce_Settlement_Executor {
 			if ( $plan->get_balance_items() || $plan->get_repoints() ) {
 				add_filter( 'woocommerce_order_fully_refunded_status', $keep_status );
 			}
+			if ( $balance ) {
+				Edit_Orders_For_WooCommerce_Balance_Orders::renew_applying( $balance );
+			}
 			$refund = Edit_Orders_For_WooCommerce_Refunds::refund(
 				$order,
 				$plan->get_refund_lines(),
-				$plan->get_refund_amount(),
+				$plan->get_parent_refund_amount(),
 				__( 'Order edited', 'wpheka-edit-orders-for-woocommerce' )
 			);
 			remove_filter( 'woocommerce_order_fully_refunded_status', $keep_status );
 
 			if ( is_wp_error( $refund ) ) {
+				$order = wc_get_order( $order->get_id() );
 				$order->add_order_note(
 					/* translators: %s: error message. */
 					sprintf( __( 'Order edit not applied: the refund could not be recorded (%s).', 'wpheka-edit-orders-for-woocommerce' ), $refund->get_error_message() )
+					. self::refunds_made_note( $order, $refunds_made )
 				);
+				$order->save();
 				return $refund;
 			}
 
@@ -234,6 +280,20 @@ class Edit_Orders_For_WooCommerce_Settlement_Executor {
 				continue;
 			}
 			$stock_note = Edit_Orders_For_WooCommerce_Stock::repoint( $order, $item, $variation );
+			if ( '' !== $stock_note ) {
+				$notes[] = $stock_note;
+			}
+		}
+
+		// The same line's units on balance orders change with it, with their stock.
+		foreach ( $plan->get_balance_repoints() as $repoint ) {
+			$paid      = wc_get_order( $repoint['balance_id'] );
+			$item      = $paid ? $paid->get_item( $repoint['item_id'] ) : null;
+			$variation = wc_get_product( $repoint['variation_id'] );
+			if ( ! $item instanceof WC_Order_Item_Product || ! $variation ) {
+				continue;
+			}
+			$stock_note = Edit_Orders_For_WooCommerce_Stock::repoint( $paid, $item, $variation );
 			if ( '' !== $stock_note ) {
 				$notes[] = $stock_note;
 			}
@@ -282,10 +342,50 @@ class Edit_Orders_For_WooCommerce_Settlement_Executor {
 		);
 		$order->save();
 
+		// One refund summary for the emails and the activity log: the original order's
+		// refund, or the first balance order's, flagged manual if any of them is.
+		if ( $balance_refunds ) {
+			$summary = is_array( $refund ) ? $refund : reset( $balance_refunds );
+			foreach ( $balance_refunds as $done ) {
+				if ( ! empty( $done['manual'] ) ) {
+					$summary['manual'] = true;
+				}
+			}
+			$refund = $summary;
+		}
+
 		return array(
-			'status' => 'applied',
-			'plan'   => $plan,
-			'refund' => $refund,
+			'status'          => 'applied',
+			'plan'            => $plan,
+			'refund'          => $refund,
+			'balance_refunds' => $balance_refunds,
 		);
+	}
+
+	/**
+	 * For a run that stopped part way: the refunds it already made, which stand, so the
+	 * store owner can check them against the order.
+	 *
+	 * @param WC_Order $order        Original order.
+	 * @param array[]  $refunds_made { order: WC_Order, amount }.
+	 * @return string Empty when none were made, otherwise a sentence starting with a space.
+	 */
+	private static function refunds_made_note( WC_Order $order, array $refunds_made ) {
+		if ( ! $refunds_made ) {
+			return '';
+		}
+
+		$made = array();
+		foreach ( $refunds_made as $done ) {
+			$made[] = sprintf(
+				/* translators: 1: amount, 2: order number. */
+				__( '%1$s on balance order #%2$s', 'wpheka-edit-orders-for-woocommerce' ),
+				wp_strip_all_tags( wc_price( $done['amount'], array( 'currency' => $order->get_currency() ) ) ),
+				$done['order']->get_order_number()
+			);
+		}
+
+		/* translators: %s: list of refunds, such as "$22.60 on balance order #123". */
+		return ' ' . sprintf( __( 'These refunds for this edit were already made and stand: %s. Check them against the order.', 'wpheka-edit-orders-for-woocommerce' ), implode( '; ', $made ) );
 	}
 }
